@@ -2,7 +2,7 @@ services:
   tabula:
     build: .
     ports:
-      - "${PORT:-80}:8080"
+      - "${PORT:-8080}:8080"
     env_file:
       - .env
     environment:

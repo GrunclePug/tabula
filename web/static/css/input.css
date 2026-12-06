@@ -1,3 +1,79 @@
 @import "tailwindcss";
 @source "../../../web/templates/**/*.html";
+@source "../../../web/static/js/app.js";
 @source "../../../internal/handlers/**/*.go";
+
+.group-container {
+	position: absolute;
+	touch-action: none;
+}
+
+.resizer {
+	position: absolute;
+	right: 0;
+	bottom: 0;
+	width: 15px;
+	height: 15px;
+	background: rgba(255, 255, 255, 0.2);
+	cursor: se-resize;
+}
+
+@keyframes modalFadeIn {
+	from {
+		opacity: 0;
+		transform: scale(0.95) translateY(10px);
+	}
+	to {
+		opacity: 1;
+		transform: scale(1) translateY(0);
+	}
+}
+
+.modal-fade-in {
+	animation: modalFadeIn 0.2s ease-out;
+}
+
+/* Markdown prose styling for document viewer modal */
+.markdown-body h1 {
+	@apply text-3xl font-bold mb-4 text-white;
+}
+
+.markdown-body h2 {
+	@apply text-2xl font-bold mb-3 mt-6 text-white border-b border-zinc-700 pb-2;
+}
+
+.markdown-body h3 {
+	@apply text-xl font-bold mb-2 mt-4 text-zinc-100;
+}
+
+.markdown-body p {
+	@apply mb-4 leading-relaxed;
+}
+
+.markdown-body a {
+	@apply text-blue-400 hover:underline;
+}
+
+.markdown-body code {
+	@apply bg-zinc-800 px-1.5 py-0.5 rounded text-sm font-mono text-zinc-200;
+}
+
+.markdown-body pre {
+	@apply bg-zinc-950 p-4 rounded-lg overflow-x-auto mb-4 border border-zinc-800;
+}
+
+.markdown-body pre code {
+	@apply bg-transparent p-0;
+}
+
+.markdown-body ul {
+	@apply list-disc list-inside mb-4;
+}
+
+.markdown-body ol {
+	@apply list-decimal list-inside mb-4;
+}
+
+.markdown-body blockquote {
+	@apply border-l-4 border-zinc-600 pl-4 italic text-zinc-400 mb-4;
+}

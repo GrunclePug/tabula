@@ -1,9 +1,12 @@
 # Compiled binaries and build outputs
 bin/
+web/static/css/style.css
 
 # Local databases and dynamic user uploads
 data/
 *.db
+*.db-shm
+*.db-wal
 
 # Private environment configuration
 .env

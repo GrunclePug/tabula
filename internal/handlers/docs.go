@@ -2,12 +2,14 @@ package handlers
 
 import (
 	"bytes"
+	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"html/template"
 	"io"
-	"log"
+	"log/slog"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -17,67 +19,128 @@ import (
 	"github.com/yuin/goldmark"
 )
 
+const (
+	maxDocBytes             = 5 << 20  // 5 MiB max markdown document size
+	maxIconFileBytes        = 10 << 20 // 10 MiB max uploaded icon file size
+	maxIconRequestBytes     = maxIconFileBytes + (1 << 20)
+	defaultIconCleanupGrace = 15 * time.Minute
+)
+
+func resolveDocsRoot(docsRoot string) string {
+	absPath, err := filepath.Abs(docsRoot)
+	if err != nil {
+		return docsRoot
+	}
+	if resolved, err := filepath.EvalSymlinks(absPath); err == nil {
+		return resolved
+	}
+	return absPath
+}
+
 func (h *Handler) DocsAutocomplete(w http.ResponseWriter, r *http.Request) {
-	query := r.URL.Query().Get("q")
+	query := strings.TrimSpace(r.URL.Query().Get("docs_path"))
 	if query == "" {
+		query = strings.TrimSpace(r.URL.Query().Get("q"))
+	}
+	if query == "" {
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
 		return
 	}
 
+	lowerQuery := strings.ToLower(query)
 	var results []string
 	err := filepath.WalkDir(h.docsRoot, func(path string, d os.DirEntry, err error) error {
 		if err != nil {
 			return err
 		}
-		if !d.IsDir() && strings.HasSuffix(d.Name(), ".md") {
-			relPath, _ := filepath.Rel(h.docsRoot, path)
-			if strings.Contains(strings.ToLower(relPath), strings.ToLower(query)) {
+		if !d.IsDir() && strings.HasSuffix(strings.ToLower(d.Name()), ".md") {
+			relPath, err := filepath.Rel(h.docsRoot, path)
+			if err != nil {
+				return nil
+			}
+			relPath = filepath.ToSlash(relPath)
+			if strings.Contains(strings.ToLower(relPath), lowerQuery) {
 				results = append(results, relPath)
 			}
 		}
 		if len(results) >= 10 {
-			return filepath.SkipDir
+			return filepath.SkipAll
 		}
 		return nil
 	})
-
-	if err != nil && err != filepath.SkipDir {
-		log.Printf("Autocomplete walking error: %v", err)
+	if err != nil {
+		slog.Error("autocomplete walking error", "err", err)
 		http.Error(w, "Failed to scan documents", http.StatusInternalServerError)
 		return
 	}
 
-	for _, res := range results {
-		fmt.Fprintf(w, "<li class='px-3 py-2 hover:bg-zinc-700 cursor-pointer text-sm text-zinc-300 transition-colors' onclick='selectDoc(\"%s\")'>%s</li>", res, res)
-	}
+	h.render(w, "autocomplete_results", results)
 }
 
 func (h *Handler) DocsView(w http.ResponseWriter, r *http.Request) {
-	docPath := r.URL.Query().Get("path")
+	docPath := strings.TrimSpace(r.URL.Query().Get("path"))
 	if docPath == "" {
 		http.Error(w, "Missing path parameter", http.StatusBadRequest)
 		return
 	}
-
-	// Resolve the absolute path and secure it against directory traversal
-	cleanPath := filepath.Clean(docPath)
-	fullPath := filepath.Join(h.docsRoot, cleanPath)
-	rel, err := filepath.Rel(h.docsRoot, fullPath)
-	if err != nil || strings.HasPrefix(rel, "..") {
-		log.Printf("Security alert: Attempted directory traversal on path: %s", docPath)
+	if filepath.IsAbs(docPath) {
+		slog.Warn("attempted absolute path access", "path", docPath)
 		http.Error(w, "Forbidden path access", http.StatusForbidden)
 		return
 	}
 
-	content, err := os.ReadFile(fullPath)
+	cleanPath := filepath.Clean(docPath)
+	if cleanPath == "." || cleanPath == ".." || strings.HasPrefix(cleanPath, ".."+string(filepath.Separator)) {
+		slog.Warn("attempted directory traversal", "path", docPath)
+		http.Error(w, "Forbidden path access", http.StatusForbidden)
+		return
+	}
+	if !strings.EqualFold(filepath.Ext(cleanPath), ".md") {
+		slog.Warn("rejected non-markdown document request", "path", docPath)
+		http.Error(w, "Forbidden path access", http.StatusForbidden)
+		return
+	}
+
+	root, err := os.OpenRoot(h.docsRoot)
 	if err != nil {
-		log.Printf("Failed to read document %s: %v", fullPath, err)
-		http.Error(w, "Document not found or unreadable", http.StatusNotFound)
+		slog.Error("failed to open docs root", "err", err)
+		http.Error(w, "Failed to open document root", http.StatusInternalServerError)
+		return
+	}
+	defer root.Close()
+
+	f, err := root.Open(filepath.ToSlash(cleanPath))
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			http.Error(w, "Document not found or unreadable", http.StatusNotFound)
+			return
+		}
+		slog.Warn("rejected document access", "path", docPath, "err", err)
+		http.Error(w, "Forbidden path access", http.StatusForbidden)
+		return
+	}
+	defer f.Close()
+
+	info, err := f.Stat()
+	if err != nil || !info.Mode().IsRegular() {
+		http.Error(w, "Forbidden path access", http.StatusForbidden)
+		return
+	}
+
+	content, err := io.ReadAll(io.LimitReader(f, maxDocBytes+1))
+	if err != nil {
+		slog.Error("failed to read document", "path", cleanPath, "err", err)
+		http.Error(w, "Document not found or unreadable", http.StatusInternalServerError)
+		return
+	}
+	if len(content) > maxDocBytes {
+		http.Error(w, "Document exceeds maximum allowed size", http.StatusRequestEntityTooLarge)
 		return
 	}
 
 	var buf bytes.Buffer
 	if err := goldmark.Convert(content, &buf); err != nil {
-		log.Printf("Failed to convert markdown to HTML: %v", err)
+		slog.Error("failed to convert markdown to HTML", "path", cleanPath, "err", err)
 		http.Error(w, "Failed to parse document content", http.StatusInternalServerError)
 		return
 	}
@@ -90,90 +153,141 @@ func (h *Handler) DocsView(w http.ResponseWriter, r *http.Request) {
 		Content: template.HTML(buf.String()),
 	}
 
-	h.tmpl.ExecuteTemplate(w, "modal", data)
+	h.render(w, "modal", data)
+}
+
+func detectImageExt(data []byte) (string, bool) {
+	switch http.DetectContentType(data) {
+	case "image/png":
+		return ".png", true
+	case "image/jpeg":
+		return ".jpg", true
+	case "image/gif":
+		return ".gif", true
+	case "image/webp":
+		return ".webp", true
+	case "image/vnd.microsoft.icon", "image/x-icon":
+		return ".ico", true
+	case "image/bmp":
+		return ".bmp", true
+	default:
+		return "", false
+	}
 }
 
 func (h *Handler) UploadIcon(w http.ResponseWriter, r *http.Request) {
-	r.ParseMultipartForm(10 << 20) // 10MB
-	file, handler, err := r.FormFile("icon")
+	r.Body = http.MaxBytesReader(w, r.Body, maxIconRequestBytes)
+
+	if err := r.ParseMultipartForm(maxIconFileBytes); err != nil {
+		if _, ok := errors.AsType[*http.MaxBytesError](err); ok {
+			http.Error(w, "Uploaded icon exceeds maximum size (10 MiB)", http.StatusRequestEntityTooLarge)
+			return
+		}
+		http.Error(w, "Invalid multipart upload", http.StatusBadRequest)
+		return
+	}
+	defer func() {
+		if r.MultipartForm != nil {
+			_ = r.MultipartForm.RemoveAll()
+		}
+	}()
+
+	file, _, err := r.FormFile("icon")
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusBadRequest)
+		http.Error(w, "Missing icon file", http.StatusBadRequest)
 		return
 	}
 	defer file.Close()
 
-	uploadsDir := filepath.Join(h.dataDir, "uploads")
-	os.MkdirAll(uploadsDir, 0755)
-
-	// Generate a unique filename to prevent overwriting
-	ext := filepath.Ext(handler.Filename)
-	if ext == "" {
-		ext = ".png"
-	}
-	
-	uniqueName := fmt.Sprintf("%d", time.Now().UnixNano())
-	randomBytes := make([]byte, 8)
-	if _, randErr := rand.Read(randomBytes); randErr == nil {
-		uniqueName = hex.EncodeToString(randomBytes)
-	}
-	filename := uniqueName + ext
-
-	dst, err := os.Create(filepath.Join(uploadsDir, filename))
+	data, err := io.ReadAll(io.LimitReader(file, maxIconFileBytes+1))
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		if _, ok := errors.AsType[*http.MaxBytesError](err); ok {
+			http.Error(w, "Uploaded icon exceeds maximum size (10 MiB)", http.StatusRequestEntityTooLarge)
+			return
+		}
+		slog.Error("failed to read uploaded icon", "err", err)
+		http.Error(w, "Failed to read uploaded icon", http.StatusBadRequest)
 		return
 	}
-	defer dst.Close()
-
-	if _, err := io.Copy(dst, file); err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+	if len(data) == 0 {
+		http.Error(w, "Empty icon file", http.StatusBadRequest)
+		return
+	}
+	if len(data) > maxIconFileBytes {
+		http.Error(w, "Uploaded icon exceeds maximum size (10 MiB)", http.StatusRequestEntityTooLarge)
 		return
 	}
 
-	fmt.Fprintf(w, "/uploads/%s", filename)
+	ext, ok := detectImageExt(data)
+	if !ok {
+		http.Error(w, "Unsupported image format", http.StatusUnsupportedMediaType)
+		return
+	}
+
+	uploadsDir := filepath.Join(h.dataDir, "uploads")
+	if err := os.MkdirAll(uploadsDir, 0o755); err != nil {
+		slog.Error("failed to create uploads directory", "dir", uploadsDir, "err", err)
+		http.Error(w, "Failed to prepare upload directory", http.StatusInternalServerError)
+		return
+	}
+
+	randomBytes := make([]byte, 8)
+	if _, err := rand.Read(randomBytes); err != nil {
+		slog.Error("failed to generate upload filename", "err", err)
+		http.Error(w, "Failed to generate filename", http.StatusInternalServerError)
+		return
+	}
+	filename := hex.EncodeToString(randomBytes) + ext
+
+	dstPath := filepath.Join(uploadsDir, filename)
+	if err := os.WriteFile(dstPath, data, 0o644); err != nil {
+		slog.Error("failed to write uploaded icon", "path", dstPath, "err", err)
+		http.Error(w, "Failed to save uploaded icon", http.StatusInternalServerError)
+		return
+	}
+
+	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+	_, _ = fmt.Fprintf(w, "/uploads/%s", filename)
 }
 
-func (h *Handler) CleanupUnusedIcons() {
+func (h *Handler) CleanupUnusedIcons(ctx context.Context) {
 	uploadsDir := filepath.Join(h.dataDir, "uploads")
 	files, err := os.ReadDir(uploadsDir)
 	if err != nil {
 		if os.IsNotExist(err) {
 			return
 		}
-		log.Printf("Failed to read uploads dir for cleanup: %v", err)
+		slog.Error("failed to read uploads dir for cleanup", "dir", uploadsDir, "err", err)
 		return
 	}
 
-	rows, err := h.db.Query("SELECT DISTINCT icon_source FROM nodes WHERE icon_source LIKE '/uploads/%'")
+	activeIcons, err := h.db.ActiveUploadIcons(ctx)
 	if err != nil {
-		log.Printf("Failed to query active icon sources for cleanup: %v", err)
+		slog.Error("failed to query active icon sources for cleanup", "err", err)
 		return
 	}
-	defer rows.Close()
 
-	activeIcons := make(map[string]bool)
-	for rows.Next() {
-		var src string
-		if err := rows.Scan(&src); err == nil {
-			parts := strings.Split(src, "/")
-			if len(parts) > 0 {
-				filename := parts[len(parts)-1]
-				activeIcons[filename] = true
-			}
-		}
-	}
-
+	now := time.Now()
 	for _, file := range files {
 		if file.IsDir() {
 			continue
 		}
 		filename := file.Name()
-		if !activeIcons[filename] {
-			filePath := filepath.Join(uploadsDir, filename)
-			log.Printf("Deleting unused icon file: %s", filePath)
-			if err := os.Remove(filePath); err != nil {
-				log.Printf("Failed to delete unused icon file %s: %v", filePath, err)
-			}
+		if _, ok := activeIcons[filename]; ok {
+			continue
+		}
+		info, err := file.Info()
+		if err != nil {
+			continue
+		}
+		if now.Sub(info.ModTime()) < h.iconGracePeriod {
+			continue
+		}
+
+		filePath := filepath.Join(uploadsDir, filename)
+		slog.Info("deleting unused icon file", "path", filePath)
+		if err := os.Remove(filePath); err != nil && !os.IsNotExist(err) {
+			slog.Error("failed to delete unused icon file", "path", filePath, "err", err)
 		}
 	}
 }
