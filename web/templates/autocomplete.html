@@ -1,0 +1,5 @@
+{{define "autocomplete_results"}}
+{{range $i, $doc := .}}
+<li id="autocomplete-item-{{$i}}" data-doc-path="{{$doc}}" class="px-3 py-2 hover:bg-zinc-700 cursor-pointer text-sm text-zinc-300 transition-colors">{{$doc}}</li>
+{{end}}
+{{end}}
